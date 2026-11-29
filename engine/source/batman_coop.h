@@ -25,10 +25,12 @@ static struct { BRExtraOAM pending,live; unsigned char third[0x50];
  unsigned color,appearance,title_row,appearance_row;
  unsigned p2_input_edge;
  unsigned grab[2][5];unsigned char grab_owner[16];
+ unsigned short prop_candidate[2];
 } br_extra;
 static unsigned char br_draw_blue[256];
 unsigned br_extra_size(void){return sizeof(br_extra);}
 unsigned br_extra_old_size(void){return sizeof(BRExtraOAM)*2+0x50;}
+unsigned br_extra_grab_size(void){return sizeof(br_extra)-sizeof(br_extra.prop_candidate);}
 void br_extra_save(void*p){memcpy(p,&br_extra,sizeof(br_extra));}
 void br_extra_load(const void*p,unsigned n){memset(&br_extra,0,sizeof(br_extra));if(p && n<=sizeof(br_extra))memcpy(&br_extra,p,n);}
 unsigned br_build_objs(SOBJ*out){
@@ -95,15 +97,48 @@ static unsigned br_map_buttons(unsigned raw){
  * per-player values follow the same capture/install boundaries, including
  * native AI and contact retries; local/ai_saved snapshots represent P1. */
 static const unsigned br_grab_addr[5]={0xa6,0xf8,0x1980,0x1982,0x19b2};
+static int br_belt_actor(unsigned slot){
+ return slot>=0x550 && slot<0xeb0 && (slot-0x550)%0xf0==0;
+}
+static int br_prop_held(unsigned slot){
+ return br_r16(slot+0x10)==0x136 && br_r16(slot+0x3c)==3;
+}
+static void br_record_prop_pickup(unsigned pc){
+ if(pc==0x80ced8 && br.active && br_r16(0x9a)==1){
+  unsigned slot=ICPU.Registers.Y.W;
+  if(br_belt_actor(slot) && br_prop_held(slot))
+   br_extra.grab_owner[(slot-0x550)/0xf0]=br_second?2:1;
+ }
+}
+enum { BR_GRAB_NONE, BR_GRAB_ENEMY, BR_GRAB_BOSS };
+/* Each boss has a separate setup phase followed by its native hold loop. */
+static int br_grab_phase(unsigned type,unsigned phase,unsigned reaction){
+ int held;
+ switch(type){
+  case 0x98:held=phase==6 || phase==7 || phase==10 || phase==11;break;
+  case 0xba:held=phase==0x1e || phase==0x1f;break;
+  case 0xde:held=phase==0x4d || phase==0x4e;break;
+  case 0xf4:held=phase==0x24 || phase==0x25;break;
+  default:
+   /* A grab punch passes through damage phase 4 before returning to the hold.
+    * A reverse toss winds up in phase 43 before using the forward toss path. */
+   held=phase==11 || phase==12 || phase==14 || (phase>=30 && phase<=38) ||
+        phase==43 || (phase==4 && reaction==7);
+   return held?BR_GRAB_ENEMY:BR_GRAB_NONE;
+ }
+ return held?BR_GRAB_BOSS:BR_GRAB_NONE;
+}
 static void br_capture(BRPlayer*p){
  unsigned i,player=p==&br.p2;
  for(i=0;i<5;i++)br_extra.grab[player][i]=i==1?Memory.RAM[0xf8]:br_r16(br_grab_addr[i]);
+ br_extra.prop_candidate[player]=br_r16(0x19b6);
  memcpy(p->obj,Memory.RAM+0x320,sizeof(p->obj));p->hp=Memory.RAM[0x8a];p->weapon=Memory.RAM[0x8e];
  memcpy(p->timer,Memory.RAM+0x9c,2);p->face[0]=Memory.RAM[0xa8];p->face[1]=Memory.RAM[0xd4];
 }
 static void br_install(const BRPlayer*p){
  unsigned i,player=p==&br.p2 || (p==&br.spawn && br_second);
  for(i=0;i<5;i++)if(i==1)Memory.RAM[0xf8]=br_extra.grab[player][i];else br_w16(br_grab_addr[i],br_extra.grab[player][i]);
+ br_w16(0x19b6,br_extra.prop_candidate[player]);
  memcpy(Memory.RAM+0x320,p->obj,sizeof(p->obj));Memory.RAM[0x8a]=p->hp;Memory.RAM[0x8e]=p->weapon;
  memcpy(Memory.RAM+0x9c,p->timer,2);Memory.RAM[0xa8]=p->face[0];Memory.RAM[0xd4]=p->face[1];
 }
@@ -253,7 +288,9 @@ static unsigned br_run(unsigned start,unsigned end){
  SICPU saved=ICPU;SCPUState cpu=CPU;unsigned count=0,carry;unsigned char stack[256];
  memcpy(stack,Memory.RAM+0x1f00,256);br_inside=1;br_jump(start);
  while(ICPU.ShiftedPB+(unsigned)(CPU.PC-CPU.PCBase)!=end && count++<100000){
-  br_death(ICPU.ShiftedPB+(unsigned)(CPU.PC-CPU.PCBase));
+  unsigned pc=ICPU.ShiftedPB+(unsigned)(CPU.PC-CPU.PCBase);
+  br_record_prop_pickup(pc);
+  br_death(pc);
   CPU.PCAtOpcodeStart=CPU.PC;
   (*ICPU.S9xOpcodes[*CPU.PC++].S9xOpcode)();
  }
@@ -496,6 +533,7 @@ static void br_arrival_begin(void){
  memset(&br_extra.pending,0,sizeof(br_extra.pending));memset(&br_extra.live,0,sizeof(br_extra.live));
  memset(br.pending,0,sizeof(br.pending));memset(br.live,0,sizeof(br.live));
  memset(br_extra.third,0,sizeof(br_extra.third));br.owner[10]=br.owner[11]=0;br_extra.terrain_stage=0;br_extra.p2_input_edge=0;memset(br_extra.grab,0,sizeof(br_extra.grab));memset(br_extra.grab_owner,0,sizeof(br_extra.grab_owner));
+ memset(br_extra.prop_candidate,0,sizeof(br_extra.prop_candidate));
  IPPU.OBJChanged=true;
 }
 static void br_prepare_arrival(void){
@@ -733,6 +771,7 @@ static void br_game_hook(unsigned pc){
   if(!br.owner[12] && !br.active && br_r16(0x35c)==2 && br_r16(0x3b0)){
    br.active=1;br.stage=br_r16(0x76);br_capture(&br.p2);memset(br_extra.third,0,0x50);
    br.owner[10]=br.owner[11]=0;br_extra.terrain_stage=0;br_extra.p2_input_edge=0;memset(br_extra.grab,0,sizeof(br_extra.grab));memset(br_extra.grab_owner,0,sizeof(br_extra.grab_owner));
+   memset(br_extra.prop_candidate,0,sizeof(br_extra.prop_candidate));
    br.spawn=br.p2;
    br.p2.obj[8]=Memory.RAM[0x328]>80?Memory.RAM[0x328]-40:Memory.RAM[0x328]+40;
    br.p2.obj[0x58]=br.p2.obj[8];
@@ -740,6 +779,7 @@ static void br_game_hook(unsigned pc){
   }
  }
  if(!br.active)return;
+ br_record_prop_pickup(pc);
  /* Stungun's introduction owns D6/6A only in phases 2 and 3. Old saves
   * can retain those flags in a combat phase; both controllers then
   * remain masked because the phase-3 release countdown no longer executes.
@@ -751,9 +791,10 @@ static void br_game_hook(unsigned pc){
    br_w16(0xd6,0);br_w16(0x6a,0);
   }
  }
- if(pc==0x80d35c && br_r16(0x9a)==1){
+ if((pc==0x80d35c || pc==0x80d353) && br_r16(0x9a)==1){
   unsigned slot=ICPU.Registers.X.W;
-  if(slot>=0x550 && slot<0xeb0 && (slot-0x550)%0xf0==0)
+  /* Both the ordinary and boss grab entry points still have the enemy in X. */
+  if(br_belt_actor(slot))
    br_extra.grab_owner[(slot-0x550)/0xf0]=br.ai?2:1;
  }
  /* Enemy AI chooses the nearer Batman, but attack contact must test both.
@@ -761,6 +802,28 @@ static void br_game_hook(unsigned pc){
   * owner[9] preserves this swap across saves inside the collision routine;
   * native hit reactions and the enemy/world update still execute once. */
  if(br_r16(0x9a)==1){
+  if(pc==0x83f910){
+   /* The native pickup check runs in the nearby player's context. Give the
+    * other player the same contact window before either gets an attack edge. */
+   const unsigned char *body=br.ai?br.ai_saved.obj:br.p2.obj;
+   unsigned slot=ICPU.Registers.X.W;
+   int dx=(short)((body[8]|body[9]<<8)-br_r16(slot+8));
+   int depth=(short)((body[0x18]|body[0x19]<<8)-br_r16(slot+0x18));
+   int height=(short)((body[0x14]|body[0x15]<<8)-br_r16(slot+0x14));
+   if(dx>-0x1a && dx<0x1a && depth>-0x10 && depth<0x10 && height>=-0x50 && height<0x30)
+    br_extra.prop_candidate[br.ai?0:1]=slot;
+  }
+  if(pc==0x82c329 && ICPU.Registers.A.W){
+   /* Match the shared prop to its carrier before diverting an enemy grab. */
+   unsigned slot,player=br.ai?2:1;
+   for(slot=0x550;slot<0xeb0;slot+=0xf0){
+    unsigned owner=br_extra.grab_owner[(slot-0x550)/0xf0];
+    if(owner && owner!=player && br_prop_held(slot)){
+     ICPU.Registers.A.W=0;ICPU._Zero=0;ICPU._Negative=0;
+     break;
+    }
+   }
+  }
   if(br.owner[9] && (pc==0x87f53b || pc==0x87f5cd || pc==0x87f635 || pc==0x87f637)){
    if(pc==0x87f53b && !ICPU.Registers.A.W && br_r16(0x380)==1){
     /* A native grab succeeds during the other player's contact retry.
@@ -947,10 +1010,23 @@ static void br_game_hook(unsigned pc){
   int choose2=x2*x2+y2*y2<x1*x1+y1*y1;
   if(br_r16(0x9a)==1){
    unsigned slot=ICPU.Registers.X.W;
-   if(slot>=0x550 && slot<0xeb0 && (slot-0x550)%0xf0==0){
+   if(br_belt_actor(slot)){
     unsigned index=(slot-0x550)/0xf0,phase=br_r16(slot+0x3c),owner=br_extra.grab_owner[index];
-    int held=phase==11 || phase==12 || (phase>=30 && phase<=38);
-    if(!held || !br_r16(slot+0x26))br_extra.grab_owner[index]=owner=0;
+    int held=br_grab_phase(br_r16(slot+0x10),phase,br_r16(slot+0x40));
+    if(br_prop_held(slot)){
+     /* Old saves only supported entering this carry state as P1. */
+     if(!owner)br_extra.grab_owner[index]=owner=1;
+    }
+    else if(!held || !br_r16(slot+0x26))br_extra.grab_owner[index]=owner=0;
+    else if(!owner && (held==BR_GRAB_BOSS || phase==4 || phase==14)){
+     /* Recover older saves with a boss hold or a grab punch in progress. */
+     unsigned p1_pose=br_r16(0x350),p2_pose=br.p2.obj[0x30]|br.p2.obj[0x31]<<8;
+     int p1_match=held==BR_GRAB_BOSS?br_r16(0x19b2)==1:br_r16(0x1982)==slot;
+     int p2_match=held==BR_GRAB_BOSS?br_extra.grab[1][4]==1:br_extra.grab[1][3]==slot;
+     int p1_holds=p1_match && Memory.RAM[0xa6] && p1_pose>=12 && p1_pose<=14;
+     int p2_holds=p2_match && (br_extra.grab[1][0]&255) && p2_pose>=12 && p2_pose<=14;
+     if(p1_holds!=p2_holds)br_extra.grab_owner[index]=owner=p1_holds?1:2;
+    }
     if(owner)choose2=owner==2;
    }
   }

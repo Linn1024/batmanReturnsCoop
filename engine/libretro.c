@@ -6,6 +6,7 @@ extern unsigned short *br_video(const unsigned short*,unsigned,unsigned,unsigned
 extern unsigned br_state_size(void);
 extern unsigned br_extra_size(void);
 extern unsigned br_extra_old_size(void);
+extern unsigned br_extra_grab_size(void);
 extern void br_extra_save(void*);
 extern void br_extra_load(const void*,unsigned);
 extern void br_state_save(void*);
@@ -939,8 +940,14 @@ bool retro_unserialize(const void* data, size_t size)
 #endif
    uint32_t sa1_old_flags = SA1.Flags;
    SSA1 sa1_state;
+   size_t base_size = retro_serialize_size() - br_extra_size();
+   size_t extra_size = size >= base_size ? size - base_size : 0;
+   size_t grab_size = br_extra_grab_size();
 
-   if (size != retro_serialize_size() && size != retro_serialize_size()-56 && size != retro_serialize_size()-60 && size != retro_serialize_size()-76 && size != retro_serialize_size()-br_extra_size()+br_extra_old_size() && size != retro_serialize_size()-br_extra_size()+br_extra_old_size()-0x50 && size != retro_serialize_size()-br_extra_size() && size != retro_serialize_size()-br_extra_size()-br_state_size()-br_sound_size()-sizeof(float))
+   if (extra_size != br_extra_size() && extra_size != grab_size &&
+       extra_size != grab_size-56 && extra_size != grab_size-60 && extra_size != grab_size-76 &&
+       extra_size != br_extra_old_size() && extra_size != br_extra_old_size()-0x50 &&
+       size != base_size && size != base_size-br_state_size()-br_sound_size()-sizeof(float))
       return false;
 
    S9xReset();
@@ -999,9 +1006,8 @@ bool retro_unserialize(const void* data, size_t size)
    buffer += sizeof(s7r);
    memcpy(&rtc_f9, buffer, sizeof(rtc_f9));
    buffer += sizeof(rtc_f9);
-   if(size>=retro_serialize_size()-br_extra_size()){br_state_load(buffer);audio_extra=buffer+br_state_size();}else br_reset();
-   { size_t old_size=retro_serialize_size()-br_extra_size();
-     br_extra_load(size>old_size ? (const uint8_t*)data+old_size : NULL,size>old_size ? size-old_size : 0); }
+   if(size>=base_size){br_state_load(buffer);audio_extra=buffer+br_state_size();}else br_reset();
+   br_extra_load(extra_size ? (const uint8_t*)data+base_size : NULL,extra_size);
 
    S9xFixSA1AfterSnapshotLoad();
    SA1.Flags |= sa1_old_flags & (TRACE_FLAG);
